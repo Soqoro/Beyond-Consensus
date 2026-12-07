@@ -28,8 +28,8 @@ MATH = old.OUT.parent.parent/'datasets/math500/6e4ed1a2a79a.xuhury8t/test.jsonl'
 VISUAL = re.compile(r'\[asy\]|<image>|\b(diagram|photograph|as shown|shown below|figure below|image below)\b', re.I)
 
 
-def code():
-    return digest({str(f.relative_to(HERE)):file_hash(f) for f in sorted(HERE.rglob('*.py'))})
+def code(directory=HERE):
+    return digest({str(f.relative_to(directory)):file_hash(f) for f in sorted(directory.rglob('*.py'))})
 
 
 def select(ds, rows, excluded, metadata, used, count):
@@ -237,15 +237,19 @@ def schedules(s,phase):
             if any(p.load(work(ds,n,i,a)/'execution.json')['status']=='completed' for a in ARMS)]
 
 
-def submit(s,phase):
+def submit(s,phase, *, entry=None, partitions="HPCAIq"):
+    entry = Path(entry or __file__).resolve()
     h=p.history
     require(not os.environ.get('SLURM_JOB_ID'),'login terminal required')
     scope=digest(s)
     if phase=='repair':
         for j in range(len(cells(s))):
-            require(p.load(OUT/'clean'/f'complete-{j}.json')==scope,'clean phase incomplete')
+            receipt = OUT/'clean'/f'complete-{j}.json'
+            require(receipt.is_file() and p.load(receipt)==scope, f'clean shard {j} incomplete')
     shards=schedules(s,phase)
-    require(shards,'empty phase')
+    if not shards:
+        print('No completed clean workflows eligible for repair.')
+        return
     folder=OUT/phase
     folder.mkdir(exist_ok=True)
     if phase=='repair':
@@ -254,10 +258,10 @@ def submit(s,phase):
         for ds,n,indices in shards:
             for i in indices:
                 for arm in ARMS:
-                    folder=work(ds,n,i,arm)
-                    if p.load(folder/'execution.json')['status']!='completed':
+                    case=work(ds,n,i,arm)
+                    if p.load(case/'execution.json')['status']!='completed':
                         continue
-                    plan=p.load(folder/'plan.json')
+                    plan=p.load(case/'plan.json')
                     old.experiment.validate(plan,n)
                     for owner in range(n):
                         affected=set()
@@ -286,8 +290,8 @@ def submit(s,phase):
         require(not any(r.get('manifest_hash')==key for r in state.get('jobs',[])+state.get('completed_jobs',[])),'already registered')
         p.save_once(folder/'schedule.json',schedule)
         argv=['sbatch','--parsable',f'--array=0-{len(shards)-1}%4','--job-name=bc-expanded-'+phase,
-              '--partition=HPCAIq','--gres=gpu:1','--cpus-per-task=4','--mem=128G','--time=08:00:00','--no-requeue',
-              '--output='+str(folder/'slurm-%A_%a.log'),'--wrap='+shlex.join([sys.executable,'-I','-B',str(Path(__file__).resolve()),'allocated',phase,key])]
+              f'--partition={partitions}','--gres=gpu:1','--cpus-per-task=4','--mem=128G','--time=08:00:00','--no-requeue',
+              '--output='+str(folder/'slurm-%A_%a.log'),'--wrap='+shlex.join([sys.executable,'-I','-B',str(entry),'allocated',phase,key])]
         h.command(['sbatch','--test-only',*argv[1:]])
         state['uncertain_submission']=dict(manifest_hash=key,snapshot=str(HERE))
         atomic_json(statefile,state)
@@ -321,25 +325,32 @@ def main():
         from expanded_report import report
         report(s)
         return
+    allocated(s, args.phase, args.binding)
+
+
+def allocated(s, phase, binding, *, clean_fn=clean, model_loader=None):
     from beyond_consensus.models.transformers_backend import require_allocation
     require_allocation()
-    folder=OUT/args.phase
+    folder=OUT/phase
     schedule=p.load(folder/'schedule.json')
-    require(digest(schedule)==args.binding and schedule['scope']==digest(s) and schedule['phase']==args.phase,'schedule binding')
+    require(digest(schedule)==binding and schedule['scope']==digest(s) and schedule['phase']==phase,'schedule binding')
     for _ in range(60):
         if (folder/'submission.json').exists():
             break
         time.sleep(1)
-    require(p.load(folder/'submission.json')==dict(scope=args.binding,job=os.environ['SLURM_ARRAY_JOB_ID']),'scheduler identity')
+    require(p.load(folder/'submission.json')==dict(scope=binding,job=os.environ['SLURM_ARRAY_JOB_ID']),'scheduler identity')
     j=int(os.environ['SLURM_ARRAY_TASK_ID'])
     require(0<=j<len(schedule['shards']),'array index')
     sys.path.insert(0,str(OUT.parent.parent/'envs/phase1-sft-peft/lib/python3.12/site-packages'))
     import torch
     require(torch.cuda.device_count()==1 and torch.cuda.get_device_properties(0).total_memory>=80000000000,'GPU qualification')
-    _,model,_=tuned.bound()
+    probe = torch.ones(1, device='cuda:0')
+    torch.cuda.synchronize()
+    del probe
+    model = model_loader() if model_loader else tuned.bound()[1]
     require(digest(model)==s['model'],'model binding')
     ds,n,indices=schedule['shards'][j]
-    fn=clean if args.phase=='clean' else repairs
+    fn=clean_fn if phase=='clean' else repairs
     fn(s,model,ds,n,indices)
     atomic_json(folder/f'complete-{j}.json',digest(s))
 

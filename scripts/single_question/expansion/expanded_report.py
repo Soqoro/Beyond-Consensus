@@ -37,9 +37,9 @@ def partial_ledgers(folder):
     return actual,reserved
 
 
-def stats(rows):
+def stats(rows, arms=ARMS):
     out={}
-    for a in ARMS:
+    for a in arms:
         rr=[r[a] for r in rows]
         out[a]=dict(status_counts=dict(Counter(x['status'] for x in rr)),planned=len(rr),finished=sum(x['status']!='pending' for x in rr),
                     valid=sum(x['status'] not in ('pending','invalid_plan') for x in rr),
@@ -52,14 +52,14 @@ def stats(rows):
                     known_repair_spend=sum(x.get('repair_tokens',0) for x in rr),
                     unresolved_reservations=sum(x.get('unresolved_reserved',0) for x in rr),
                     planner_tokens=sum(x['planner_tokens'] for x in rr),clean_worker_tokens=sum(x['clean_tokens'] for x in rr))
-    both=[r for r in rows if all(r[a]['correct'] is True for a in ARMS)]
-    paired=[r for r in both if all(r[a]['robust'] is True for a in ARMS)]
-    costs=[mean(r[a]['mean'] for r in paired) for a in ARMS] if paired else [None,None]
+    both=[r for r in rows if all(r[a]['correct'] is True for a in arms)]
+    paired=[r for r in both if all(r[a]['robust'] is True for a in arms)]
+    costs=[mean(r[a]['mean'] for r in paired) for a in arms] if paired else [None,None]
     return dict(arms=out,both_clean_correct=len(both),paired_all_owner_correct=len(paired),
-                mean_repair_tokens=dict(zip(ARMS,costs)),saving_pct=100*(1-costs[0]/costs[1]) if costs[1] else None)
+                mean_repair_tokens=dict(zip(arms,costs)),saving_pct=100*(1-costs[0]/costs[1]) if costs[1] else None)
 
 
-def interval(rows):
+def interval(rows, arms=ARMS):
     # Resample questions within dataset, preserving both arms and all available sizes.
     groups=defaultdict(lambda:defaultdict(list))
     for r in rows:
@@ -68,8 +68,8 @@ def interval(rows):
     for qs in groups.values():
         blocks=[]
         for rr in qs.values():
-            paired=[r for r in rr if all(r[a]['robust'] is True for a in ARMS)]
-            blocks.append(tuple(sum(r[a]['mean'] for r in paired) for a in ARMS))
+            paired=[r for r in rr if all(r[a]['robust'] is True for a in arms)]
+            blocks.append(tuple(sum(r[a]['mean'] for r in paired) for a in arms))
         strata.append(blocks)
     rng=random.Random(4281)
     savings=[]
@@ -86,7 +86,7 @@ def interval(rows):
         [savings[int(q*(len(savings)-1))] for q in (.025,.975)] if savings else None))
 
 
-def report(s):
+def collect_rows(s, *, arms=ARMS, output=OUT, case_path=work, inherited=None):
     k=digest(s)
     keys={}
     for ds,ref in s['evaluators'].items():
@@ -97,28 +97,29 @@ def report(s):
         else:
             z=p.load(path)
             keys[ds]={x['id']:x for x in z} if isinstance(z,list) else z
-    judgments={}
-    if (OUT/'math-judgments.json').exists():
-        j=p.load(OUT/'math-judgments.json')
+    judgments=dict(inherited or {})
+    if (output/'math-judgments.json').exists():
+        j=p.load(output/'math-judgments.json')
         require(j['scope_digest']==k and j['reviewer'].strip() and j['kind'] in ('human','AI-assisted')
                 and all(type(x)is bool for x in j['artifacts'].values()),'math judgments')
-        judgments=j['artifacts']
+        require(all(judgments.get(key,label)==label for key,label in j['artifacts'].items()), 'conflicting math judgments')
+        judgments.update(j['artifacts'])
     packet={}
     rows=[]
     for ds,n,indices in cells(s):
         for i in indices:
             src=s['sources'][ds][i]
             row=dict(dataset=ds,n=n,source_id=src['id'])
-            for a in ARMS:
-                folder=work(ds,n,i,a)
+            for a in arms:
+                folder=case_path(ds,n,i,a)
                 path=folder/'execution.json'
                 result=p.load(path) if path.exists() else dict(status='pending')
                 ok=grade(ds,src,result['terminal'],keys,judgments,packet) if result['status']=='completed' else (
                     None if result['status']=='pending' else False)
                 owners=[]
-                repair_folder=OUT/'repair'/folder.parent.name/folder.name
+                repair_folder=output/'repair'/folder.parent.name/folder.name
                 for o in range(n):
-                    rec=OUT/'repair'/folder.parent.name/folder.name/f'loss-{o}.result.json'
+                    rec=output/'repair'/folder.parent.name/folder.name/f'loss-{o}.result.json'
                     if rec.is_file():
                         x=p.load(rec)
                         require(x['owner']==o,'incident binding')
@@ -146,6 +147,12 @@ def report(s):
                             clean_tokens=used,repair_tokens=repair_used,unresolved_reserved=reserved+repair_reserved,
                             mean=mean(x['tokens'] for x in owners) if robust else None)
             rows.append(row)
+    return rows,packet
+
+
+def report(s):
+    k=digest(s)
+    rows,packet=collect_rows(s)
     tables={}
     for ds in ('all',*s['sources']):
         for n in ('all',*SIZES):
