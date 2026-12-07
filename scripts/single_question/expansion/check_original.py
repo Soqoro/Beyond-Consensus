@@ -26,6 +26,8 @@ class Controls(unittest.TestCase):
             s = follow.build_scope(e, parent, results, grades)
             self.assertEqual(set(s['sources']), set(follow.COUNTS))
             self.assertEqual(len(e.cells(s)), 161)
+            self.assertEqual(s['parallelism'], 3)
+            self.assertTrue(s['account_external_gpu_job'])
             self.assertEqual(sum(len(ids)*(n+2) for ds,n,ids in e.cells(s)), s['clean_worker_call_cap'])
             self.assertEqual(len(s['fit']), 805)
             self.assertEqual(set(s['fit'].values()), {'fixture-0'})
@@ -70,8 +72,8 @@ class Controls(unittest.TestCase):
 
     def test_repair_submission_and_receipt_directory(self):
         src = dict(id='fixture', problem='Fixture')
-        s = dict(protocol='unit', sources={'math500':[src]})
-        stage = [('math500',2,[0])]
+        s = dict(protocol='unit', sources={'math500':[src]*3}, parallelism=3, account_external_gpu_job=True)
+        stage = [('math500',2,[0,1,2])]
         plan = {'tasks':[dict(owner=i%2,parents=[i-1] if i else [],responsibility='Unit') for i in range(4)]}
         with tempfile.TemporaryDirectory() as tmp, patch.object(e,'OUT',Path(tmp)/'run'), \
              patch.object(e,'ARMS',(follow.ARM,)), patch.object(e,'cells',return_value=stage), \
@@ -79,20 +81,61 @@ class Controls(unittest.TestCase):
              patch.object(e.p.history,'guard'), patch.object(e.p.history,'command',return_value='42') as submit:
             case=e.work('math500',2,0,follow.ARM)
             e.atomic_json(Path(tmp)/'reg/registry.json',{})
-            e.atomic_json(case/'plan.json',plan)
-            e.atomic_json(case/'execution.json',dict(status='completed'))
+            for i in stage[0][2]:
+                dest=e.work('math500',2,i,follow.ARM)
+                e.atomic_json(dest/'plan.json',plan)
+                e.atomic_json(dest/'execution.json',dict(status='completed'))
             with self.assertRaises(e.Invalid):
                 e.submit(s,'repair')
             e.atomic_json(e.OUT/'clean/complete-0.json',e.digest(s))
             e.submit(s,'repair',entry=Path(follow.__file__),partitions=follow.PARTITIONS)
             schedule=e.p.load(e.OUT/'repair/schedule.json')
-            self.assertEqual(schedule['limits'], dict(incidents=2,worker_calls=7,token_cap=7*16384))
+            self.assertEqual(schedule['limits'], dict(incidents=6,worker_calls=21,token_cap=21*16384))
             self.assertEqual(e.p.load(e.OUT/'repair/submission.json')['job'],'42')
             self.assertFalse((case/'submission.json').exists())
+            self.assertIn('--array=0-2%3',submit.call_args.args[0])
             self.assertIn(f'--partition={follow.PARTITIONS}',submit.call_args.args[0])
             self.assertIn(str(Path(follow.__file__)),submit.call_args.args[0][-1])
             e.submit(s,'repair',entry=Path(follow.__file__),partitions=follow.PARTITIONS)
             self.assertEqual(submit.call_count,2)  # One test-only and one live submission.
+
+    def test_clean_external_gpu_accounting(self):
+        from beyond_consensus.experiments import cluster
+        from beyond_consensus.util import BCError
+        s = dict(protocol='unit', sources={}, parallelism=3, account_external_gpu_job=True,
+                 planner_calls=805, clean_worker_call_cap=5635, clean_token_cap=105512960)
+        shards = [('math500', 2, [i]) for i in range(161)]
+        external = '1134943'
+        with tempfile.TemporaryDirectory() as tmp, patch.object(e, 'OUT', Path(tmp)), \
+             patch.object(e, 'schedules', return_value=shards), \
+             patch.object(e.p.history, 'registry_root', return_value=Path(tmp)/'reg'), \
+             patch.object(e.p.history, 'command', return_value='42') as submit, \
+             patch.object(cluster, 'command') as inspect:
+            registry = Path(tmp)/'reg/registry.json'
+            allocation = 2
+            def scheduler(argv):
+                if argv[0] == 'squeue':
+                    return external
+                if argv[0] == 'scontrol':
+                    return f'JobId={external} ReqTRES=gres/gpu={allocation}'
+                raise AssertionError(argv)
+            inspect.side_effect = scheduler
+            e.atomic_json(registry, {})
+            with self.assertRaisesRegex(BCError, 'exceed four'):
+                e.submit(s,'clean')
+            allocation = 1
+            e.atomic_json(registry, {'jobs':[dict(job_id=external)]})
+            with self.assertRaisesRegex(e.Invalid, 'registered campaign'):
+                e.submit(s,'clean')
+            submit.assert_not_called()
+            e.atomic_json(registry, {})
+            e.submit(s,'clean')
+            for call in submit.call_args_list:
+                self.assertIn('--array=0-160%3', call.args[0])
+                self.assertIn('--gres=gpu:1', call.args[0])
+            job, = e.p.load(registry)['jobs']
+            self.assertEqual((job['job_id'], job['concurrency'], job['reserved_physical_gpus']), ('42',3,3))
+            self.assertEqual(e.p.load(e.OUT/'clean/submission.json')['job'], '42')
 
     def test_pairwise_vs_three_way_and_empty(self):
         a,b,c=(follow.ARM,*follow.REFERENCES)

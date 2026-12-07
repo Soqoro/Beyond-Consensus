@@ -14,7 +14,7 @@ ARM = 'original_qwen7b'
 REFERENCES = ('v2_step640', 'qwen35_27b')
 SIZES = tuple(range(2, 9))
 PARTITIONS = 'HPCAIq,NA100q,PA10080q,NH100q'
-NAME = 'expanded-original-qwen7b-three-benchmarks-v1'
+NAME = 'expanded-original-qwen7b-three-benchmarks-v2'
 
 
 def runtime():
@@ -61,7 +61,7 @@ def build_scope(e, parent, results, judgments):
                 evaluators={ds: parent['evaluators'][ds] for ds in sources},
                 reference_results=e.digest(results), reference_judgments=e.digest(judgments),
                 planner_calls=len(fit), clean_worker_call_cap=worker_calls, clean_token_cap=(len(fit)+worker_calls)*16384,
-                partitions=PARTITIONS, parallelism=4)
+                partitions=PARTITIONS, parallelism=3, account_external_gpu_job=True)
 
 
 def implementation(e):
@@ -179,7 +179,7 @@ def main():
         print('Retained historical controls:', json.dumps(report.stats(list(history.values()), arms=REFERENCES)))
         e.OUT.mkdir(exist_ok=True)
         e.p.save_once(path, s)
-        print(json.dumps(dict(scope=e.digest(s), sources=COUNTS, planner_calls=s['planner_calls'],
+        print(json.dumps(dict(scope=e.digest(s), sources=COUNTS, concurrent_gpus=s['parallelism'], planner_calls=s['planner_calls'],
                               clean_worker_call_cap=s['clean_worker_call_cap'], clean_shards=len(e.cells(s)))))
         return
     s = e.p.load(path)

@@ -273,8 +273,11 @@ def submit(s,phase, *, entry=None, partitions="HPCAIq"):
         limits=dict(worker_calls=calls,incidents=incidents,token_cap=calls*16384)
     else:
         limits={k:s[k] for k in ('planner_calls','clean_worker_call_cap','clean_token_cap')}
+    concurrency = s.get('parallelism', 4)
+    require(type(concurrency) is int and 1 <= concurrency <= 4, 'invalid array GPU limit')
+    slots = min(concurrency, len(shards))
     schedule=dict(phase=phase,scope=scope,shards=shards,limits=limits)
-    print(json.dumps(dict(limits=limits,array_elements=len(shards),gpu_hour_ceiling=8*len(shards))),flush=True)
+    print(json.dumps(dict(limits=limits,array_elements=len(shards),concurrent_gpus=slots,gpu_hour_ceiling=8*len(shards))),flush=True)
     key=digest(schedule)
     root=h.registry_root()
     with directory_lock(root/'.submission.lock'):
@@ -286,10 +289,18 @@ def submit(s,phase, *, entry=None, partitions="HPCAIq"):
             return
         statefile=root/'registry.json'
         state=p.load(statefile)
-        h.guard(state)
+        if s.get('account_external_gpu_job', False):
+            h.guard(state, allow_accounted_overlap=True, requested_gpus=slots)
+            # Only unrelated project jobs can share the four-GPU personal limit.
+            registered = {r['job_id'] for r in state.get('jobs', [])}
+            if registered:
+                active = {j.split('_')[0] for j in old.active_gpu_jobs()}
+                require(registered.isdisjoint(active), 'a registered campaign is still active')
+        else:
+            h.guard(state)
         require(not any(r.get('manifest_hash')==key for r in state.get('jobs',[])+state.get('completed_jobs',[])),'already registered')
         p.save_once(folder/'schedule.json',schedule)
-        argv=['sbatch','--parsable',f'--array=0-{len(shards)-1}%4','--job-name=bc-expanded-'+phase,
+        argv=['sbatch','--parsable',f'--array=0-{len(shards)-1}%{slots}','--job-name=bc-expanded-'+phase,
               f'--partition={partitions}','--gres=gpu:1','--cpus-per-task=4','--mem=128G','--time=08:00:00','--no-requeue',
               '--output='+str(folder/'slurm-%A_%a.log'),'--wrap='+shlex.join([sys.executable,'-I','-B',str(entry),'allocated',phase,key])]
         h.command(['sbatch','--test-only',*argv[1:]])
@@ -299,10 +310,10 @@ def submit(s,phase, *, entry=None, partitions="HPCAIq"):
         require(re.fullmatch('[0-9]+',job),'unexpected Slurm receipt')
         state['completed_jobs']=(state.get('completed_jobs',[])+state.get('jobs',[]))[-100:]
         state.update(uncertain_submission=None,jobs=[dict(job_id=job,manifest_hash=key,snapshot=str(HERE),output=str(folder),
-                    concurrency=4,physical_gpus_per_job=1,reserved_physical_gpus=4,mode=s['protocol']+'/'+phase)])
+                    concurrency=slots,physical_gpus_per_job=1,reserved_physical_gpus=slots,mode=s['protocol']+'/'+phase)])
         atomic_json(statefile,state)
         atomic_json(path,dict(job=job,scope=key))
-        print(f'{phase}: Slurm array {job}, {len(shards)} elements, up to four GPUs',flush=True)
+        print(f'{phase}: Slurm array {job}, {len(shards)} elements, up to {slots} GPUs',flush=True)
 
 
 def main():

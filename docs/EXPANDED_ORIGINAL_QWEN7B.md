@@ -14,7 +14,7 @@ The archived controls on the retained cohort give 542 valid plans, 464 completio
 
 ## Run in the Jupyter browser terminal
 
-Use a checkout of this release in its own directory. The existing staged parent runtime and private parent results must be accessible under `/dataset/suaq0001/beyond-consensus/diagnostics`. The parent runtime is read-only for these commands. The scripts use the existing shared per-user submission registry, four GPUs maximum, one GPU with at least 80 GB per array element, four CPUs, 128 GB host memory and eight hours maximum per element. Slurm chooses from HPCAIq, NA100q, PA10080q and NH100q. Each submission returns immediately.
+Use a checkout of this release in its own directory. The existing staged parent runtime and private parent results must be accessible under `/dataset/suaq0001/beyond-consensus/diagnostics`. The parent runtime is read-only for these commands. The scripts use the existing shared per-user submission registry, up to three concurrent array elements, one GPU with at least 80 GB per array element, four CPUs, 128 GB host memory and eight hours maximum per element. Slurm chooses from HPCAIq, NA100q, PA10080q and NH100q. Both the clean and repair arrays keep one of the four personal GPU slots available for another project. Under the shared registry lock, the launcher counts the GPU requests of other running and pending jobs and checks for an active Beyond Consensus campaign before submitting. Each submission returns immediately.
 
 From the root of the pinned checkout, run:
 
@@ -38,6 +38,6 @@ Report progress or final outcomes:
 "$py" -I -B "$launch" report
 ```
 
-The directory `$store/diagnostics/expanded-original-qwen7b-three-benchmarks-v1` contains the bound scope, schedules, execution receipts, private MATH review packet and final joined results. Existing blinded decisions are reused only when the source and entire terminal artifact hash match. Review any new entries in `math-review.private.json`. Store adjudications in `math-judgments.json` with the new scope digest, a reviewer, kind (`human` or `AI-assisted`) and an `artifacts` map from review ID to JSON boolean, then run `report` again. The output records `final` together with clean, repair, incident and grading coverage. Keep private evaluation files on the cluster.
+The directory `$store/diagnostics/expanded-original-qwen7b-three-benchmarks-v2` contains the bound scope, schedules, execution receipts, private MATH review packet and final joined results. Existing blinded decisions are reused only when the source and entire terminal artifact hash match. Review any new entries in `math-review.private.json`. Store adjudications in `math-judgments.json` with the new scope digest, a reviewer, kind (`human` or `AI-assisted`) and an `artifacts` map from review ID to JSON boolean, then run `report` again. The output records `final` together with clean, repair, incident and grading coverage. Keep private evaluation files on the cluster.
 
 CPU controls run with `python -I -B scripts/single_question/expansion/check_original.py` against the staged parent package. For local verification the control script accepts `--runtime PATH` to a previously unpacked copy. The production launcher uses the frozen cluster path.
