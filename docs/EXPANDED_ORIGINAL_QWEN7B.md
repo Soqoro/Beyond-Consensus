@@ -41,3 +41,17 @@ Report progress or final outcomes:
 The directory `$store/diagnostics/expanded-original-qwen7b-three-benchmarks-v2` contains the bound scope, schedules, execution receipts, private MATH review packet and final joined results. Existing blinded decisions are reused only when the source and entire terminal artifact hash match. Review any new entries in `math-review.private.json`. Store adjudications in `math-judgments.json` with the new scope digest, a reviewer, kind (`human` or `AI-assisted`) and an `artifacts` map from review ID to JSON boolean, then run `report` again. The output records `final` together with clean, repair, incident and grading coverage. Keep private evaluation files on the cluster.
 
 CPU controls run with `python -I -B scripts/single_question/expansion/check_original.py` against the staged parent package. For local verification the control script accepts `--runtime PATH` to a previously unpacked copy. The production launcher uses the frozen cluster path.
+
+## Resume repair array 1135391
+
+The supplied accounting shows five completed shards, three on HPCAIq/node14 and two on NA100q/node01. The other 156 allocations ran on node01, reported a CUDA device unavailable error and produced no case repair directories. The representative traceback ends at the launcher’s first CUDA tensor allocation. The original report recorded 16 of 550 owner-loss tests. Include the failed allocations in Slurm time accounting.
+
+Run this from the recovery checkout in the Jupyter login terminal. Submission returns a Slurm array ID. Each selected shard must have the original failed accounting record, a traceback at the CUDA probe and an untouched case directory path. The retry saves its logs and index mapping in `repair-retry-1135391`. It uses the frozen worker and repair implementation and writes each successful result at its original index.
+
+```bash
+py=/dataset/suaq0001/beyond-consensus/envs/bc-gpu-py312/bin/python
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+"$py" -I -B scripts/single_question/expansion/retry_original.py submit
+```
+
+The expected submission covers 156 shards and 534 owner losses, using up to three GPUs on HPCAIq/node14. After the array finishes, run `original_qwen.py report` as above and check for 161 repair receipts and 550 owner receipts. The blinded MATH review is a separate input to final accuracy.

@@ -1,14 +1,16 @@
 """Run offline controls against the deployed or locally unpacked parent runtime."""
 import argparse
 from contextlib import contextmanager
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import original_qwen as follow
+import retry_original as retry
 
 
 class Controls(unittest.TestCase):
@@ -195,6 +197,108 @@ class Controls(unittest.TestCase):
         s['reference_results']=e.digest(data)
         with self.assertRaises(e.Invalid):
             follow.reference_rows(e,s,data)
+
+
+class RetryControls(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(e, 'OUT', root/'campaign'))
+        self.folder = e.OUT/f'repair-retry-{retry.ARRAY}'
+        self.repair = e.OUT/'repair'
+        registry = root/'registry'
+        e.atomic_json(registry/'registry.json', {})
+        self.enterContext(patch.object(e.p.history, 'registry_root', return_value=registry))
+        self.guard = self.enterContext(patch.object(e.p.history, 'guard'))
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop('SLURM_JOB_ID', None)
+        self.scope = dict(protocol=follow.NAME, parallelism=3)
+        sizes = [2, 2, 4, 4, 4] + [3]*90 + [4]*66
+        self.schedule = dict(phase='repair', scope=retry.SCOPE,
+                             shards=[['math500', n, [j]] for j,n in enumerate(sizes)])
+        rows = []
+        for j in range(len(sizes)):
+            if j < 5:
+                e.atomic_json(self.repair/f'complete-{j}.json', retry.SCOPE)
+                status = 'COMPLETED|0:0|' + ('HPCAIq|node14' if j < 3 else 'NA100q|node01')
+            else:
+                (self.repair/f'slurm-{retry.ARRAY}_{j}.log').write_text(retry.PROBE+'\n'+retry.ERROR+'\n')
+                status = 'FAILED|1:0|NA100q|node01'
+            rows.append(f'{retry.ARRAY}_{j}|{status}')
+        self.accounting = '\n'.join(rows)
+        def scheduler(argv):
+            if argv[0] == 'sacct':
+                return self.accounting
+            self.assertEqual(argv[0], 'sbatch')
+            return '888'
+        self.schedule_call = self.enterContext(patch.object(e.p.history, 'command', side_effect=scheduler))
+
+    def test_changed_source_schedule_is_rejected(self):
+        original_scope = dict(implementation=follow.implementation(e), parent_runtime=e.code(follow.RUNTIME))
+        key = e.digest(original_scope)
+        campaign = e.OUT.parent/follow.NAME
+        archive = campaign/'repair'
+        schedule = dict(self.schedule, scope=key)
+        e.atomic_json(campaign/'scope.json', original_scope)
+        e.atomic_json(archive/'schedule.json', schedule)
+        e.atomic_json(archive/'submission.json', dict(job=retry.ARRAY, scope=e.digest(schedule)))
+        with patch.object(e.old, 'OUT', campaign.parent/'parent'), patch.object(e, 'ARMS'), \
+             patch.object(retry, 'SCOPE', key):
+            self.assertEqual(retry.load_run(e), (original_scope, schedule))
+            e.atomic_json(archive/'schedule.json', dict(schedule, shards=schedule['shards'][1:]))
+            with self.assertRaisesRegex(e.Invalid, 'schedule'):
+                retry.load_run(e)
+
+    def test_retry_only_before_work_started(self):
+        partial = self.repair/'math500-3'/f'{follow.ARM}-5'
+        partial.mkdir(parents=True)
+        (self.repair/f'slurm-{retry.ARRAY}_6.log').write_text('failure after repair\n'+retry.ERROR)
+        self.assertEqual(retry.candidates(e, self.schedule), list(range(7,161)))
+        self.accounting = self.accounting.replace('HPCAIq|node14', 'NA100q|node01')
+        with self.assertRaisesRegex(e.Invalid, 'target node'):
+            retry.candidates(e, self.schedule)
+        self.accounting = self.accounting.split('\n',1)[1]
+        with self.assertRaisesRegex(e.Invalid, 'accounting'):
+            retry.candidates(e, self.schedule)
+
+    def test_submission_reconciliation_and_original_index(self):
+        def submit():
+            retry.submit(e, self.scope, self.schedule, self.folder)
+        submit()
+        metadata = e.p.load(self.folder/'binding.json')
+        key = e.digest(metadata)
+        self.assertEqual(metadata['indices'], list(range(5,161)))
+        self.assertEqual(metadata['owner_losses'], 534)
+        self.guard.assert_called_once()
+        self.assertEqual(self.guard.call_args.kwargs, dict(allow_accounted_overlap=True, requested_gpus=3))
+        calls = [c.args[0] for c in self.schedule_call.call_args_list if c.args[0][0] == 'sbatch']
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            for arg in ('--array=0-155%3', '--partition=HPCAIq', '--nodelist=node14', '--gres=gpu:1'):
+                self.assertIn(arg, call)
+        count = self.schedule_call.call_count
+        submit()
+        # Simulate a driver exit between the durable registry and local receipt writes.
+        (self.folder/'submission.json').unlink()
+        submit()
+        self.assertEqual(self.schedule_call.call_count, count)
+        self.assertEqual(e.p.load(self.folder/'submission.json'), dict(scope=key, job='888'))
+        torch = Mock()
+        torch.cuda.device_count.return_value = 1
+        torch.cuda.get_device_properties.return_value.total_memory = 80000000000
+        env = dict(SLURM_JOB_ID='889', CUDA_VISIBLE_DEVICES='0', SLURM_ARRAY_JOB_ID='888',
+                   SLURM_ARRAY_TASK_ID='1', SLURM_JOB_NODELIST='node14')
+        with patch.dict(os.environ, env), patch.dict(sys.modules, torch=torch), patch.object(sys,'path',sys.path[:]), \
+             patch.object(e, 'repairs') as run, patch.object(follow, 'model_inventory', return_value='pinned'):
+            retry.allocated(e, self.scope, self.schedule, self.folder, key)
+            run.assert_called_once_with(self.scope, 'pinned', 'math500', 3, [6])
+            self.assertEqual(e.p.load(self.repair/'complete-6.json'), retry.SCOPE)
+            self.assertFalse((self.repair/'complete-5.json').exists())
+            with self.assertRaisesRegex(e.Invalid, 'already exists'):
+                retry.allocated(e, self.scope, self.schedule, self.folder, key)
+            os.environ['SLURM_JOB_NODELIST'] = 'node01'
+            with self.assertRaisesRegex(e.Invalid, 'placement'):
+                retry.allocated(e, self.scope, self.schedule, self.folder, key)
+            run.assert_called_once()
 
 
 if __name__=='__main__':
