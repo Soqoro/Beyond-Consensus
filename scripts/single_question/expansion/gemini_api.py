@@ -22,8 +22,8 @@ def key():
     return value
 
 
-def exchange(url, credential, body=None):
-    headers = {'x-goog-api-key': credential, 'Accept': 'application/json'}
+def exchange_json(url, headers, body=None):
+    headers = {**headers, 'Accept': 'application/json'}
     data = None
     if body is not None:
         data = json.dumps(body, ensure_ascii=False).encode()
@@ -33,6 +33,10 @@ def exchange(url, credential, body=None):
         return json.load(response)
 
 
+def exchange(url, credential, body=None):
+    return exchange_json(url, {'x-goog-api-key': credential}, body)
+
+
 def metadata():
     data = exchange(URL, key())
     if data.get('name') != 'models/' + MODEL or 'generateContent' not in data.get('supportedGenerationMethods', []):
@@ -40,7 +44,11 @@ def metadata():
     return {k: data.get(k) for k in ('name', 'version', 'inputTokenLimit', 'outputTokenLimit')}
 
 
-def body(request, limit):
+def supports(metadata, limit):
+    return metadata.get('name') == 'models/' + MODEL and metadata.get('outputTokenLimit', 0) >= limit
+
+
+def public_prompt_and_schema(request):
     # The user message is exactly the JSON string passed to the original chat template.
     text = json.dumps(request, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     schema = json.loads(json.dumps(request['schema']))
@@ -49,6 +57,11 @@ def body(request, limit):
     # does not promise to enforce character lengths or unique array elements.
     del fields['responsibility']['minLength'], fields['responsibility']['maxLength']
     del fields['parents']['uniqueItems']
+    return text, schema
+
+
+def body(request, limit):
+    text, schema = public_prompt_and_schema(request)
     return dict(contents=[dict(role='user', parts=[dict(text=text)])],
                 generationConfig=dict(temperature=0, candidateCount=1, maxOutputTokens=limit,
                                       responseMimeType='application/json', responseJsonSchema=schema))
@@ -74,26 +87,31 @@ def extract(data):
     return result
 
 
-def generate(payload, credential):
+def generate_once(send, extract_response):
     start = time.monotonic()
     try:
-        response = exchange(URL + ':generateContent', credential, payload)
+        response = send()
         try:
-            row = extract(response)
+            row = extract_response(response)
         except (ValueError, TypeError, AttributeError, KeyError):
             row = dict(outcome='malformed_response', raw='', boundary_valid=False,
-                       usage=response.get('usageMetadata') if isinstance(response, dict) else None)
+                       usage=response.get('usageMetadata', response.get('usage')) if isinstance(response, dict) else None)
     except urllib.error.HTTPError as exc:
         row = dict(outcome='http_error', http_status=exc.code, raw='', boundary_valid=False)
         row['retry_after'] = exc.headers.get('Retry-After') if exc.headers else None
         # Only retain the symbolic provider status; error messages can echo requests.
         try:
-            status = json.loads(exc.read(16384))['error']['status']
-            if isinstance(status,str) and status.replace('_','').isalpha() and status.isupper():
+            error = json.loads(exc.read(16384))['error']
+            status = error.get('status') or error.get('code') or error.get('type')
+            if isinstance(status, str) and len(status) <= 80 and status.replace('_','').isalnum():
                 row['provider_status'] = status
-        except (ValueError, OSError, TypeError, KeyError, http.client.HTTPException):
+        except (ValueError, OSError, TypeError, KeyError, AttributeError, http.client.HTTPException):
             pass
     except (OSError, ValueError, EOFError, http.client.HTTPException) as exc:
         row = dict(outcome='delivery_unknown', error=type(exc).__name__, raw='', boundary_valid=False)
     row['seconds'] = time.monotonic()-start
     return row
+
+
+def generate(payload, credential):
+    return generate_once(lambda: exchange(URL + ':generateContent', credential, payload), extract)

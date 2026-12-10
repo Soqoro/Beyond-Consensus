@@ -6,6 +6,8 @@ import getpass
 import json
 import os
 from pathlib import Path
+from typing import NamedTuple
+from types import ModuleType
 import sys
 import time
 
@@ -18,11 +20,22 @@ NAME = 'expanded-gemini-three-benchmarks-v1'
 ARM = 'gemini_argon'
 PARENT = 'c65a0c4feac0e2f510d1b7ee7368868f321ec93422f2ae091459f59b3875cf3d'
 CONTROLS = (original.ARM, *original.REFERENCES)
-SERVICE_ERRORS = {'http_error', 'delivery_unknown', 'malformed_response'}
+SERVICE_ERRORS = {'http_error', 'delivery_unknown', 'malformed_response', 'provider_failure'}
 
 
-def implementation(e):
-    return e.digest([original.implementation(e), e.file_hash(HERE/'gemini.py'), e.file_hash(HERE/'gemini_api.py')])
+class HostedPlanner(NamedTuple):
+    name: str
+    arm: str
+    transport: ModuleType
+    entry: Path
+
+
+GEMINI = HostedPlanner(NAME, ARM, api, Path(__file__).resolve())
+
+
+def implementation(e, planner=GEMINI):
+    files = {Path(__file__).resolve(), Path(api.__file__).resolve(), Path(planner.transport.__file__).resolve(), planner.entry}
+    return e.digest([original.implementation(e), {p.name:e.file_hash(p) for p in sorted(files)}])
 
 
 def inputs(e):
@@ -47,16 +60,16 @@ def cases(e, s):
             yield ds, n, i, f'{ds}/{n}/{i}'
 
 
-def payload(e, s, ds, n, i):
+def payload(e, s, ds, n, i, planner=GEMINI):
     public = s['sources'][ds][i]
-    return api.body(e.old.experiment.request(ds, public, n), e.p.OUTPUT)
+    return planner.transport.body(e.old.experiment.request(ds, public, n), e.p.OUTPUT)
 
 
-def build_scope(e, parent, history, grades, metadata):
-    s = dict(protocol=NAME, parent=PARENT, implementation=implementation(e),
+def build_scope(e, parent, history, grades, metadata, planner=GEMINI):
+    s = dict(protocol=planner.name, parent=PARENT, implementation=implementation(e,planner),
              parent_runtime=parent['parent_runtime'], model=parent['model'], worker_revision=parent['worker_revision'],
-             sources=parent['sources'], evaluators=parent['evaluators'], sizes=parent['sizes'], arms=[ARM],
-             planner=api.MODEL, endpoint=api.URL, metadata=metadata, reference_results=e.digest(history),
+             sources=parent['sources'], evaluators=parent['evaluators'], sizes=parent['sizes'], arms=[planner.arm],
+             planner=planner.transport.MODEL, endpoint=planner.transport.URL, metadata=metadata, reference_results=e.digest(history),
              inherited_grades=e.digest(grades), parallelism=3, partitions='HPCAIq', account_external_gpu_job=True,
              planner_calls=805, planner_output_limit=e.p.OUTPUT, clean_worker_call_cap=5635,
              clean_token_cap=5635*16384)
@@ -66,25 +79,26 @@ def build_scope(e, parent, history, grades, metadata):
     e.require(len(history['rows']) == len(expected) == 805 and {original.row_key(r) for r in history['rows']} == expected
               and all(type(r[a]['robust']) is bool and type(r[a]['correct']) is bool for r in history['rows'] for a in CONTROLS),
               'final three-planner reference rows')
-    s['requests'] = {k:e.digest(payload(e,s,ds,n,i)) for ds,n,i,k in cases(e,s)}
-    e.require(len(s['requests']) == s['planner_calls'] and metadata['name'] == 'models/'+api.MODEL and
-              metadata['outputTokenLimit'] >= e.p.OUTPUT, 'hosted endpoint or plan count')
+    s['requests'] = {k:e.digest(payload(e,s,ds,n,i,planner)) for ds,n,i,k in cases(e,s)}
+    e.require(len(s['requests']) == s['planner_calls'] and planner.transport.supports(metadata, e.p.OUTPUT),
+              'hosted endpoint or plan count')
     return s
 
 
-def hosted_plans(e, s):
+def hosted_plans(e, s, planner=GEMINI):
+    api = planner.transport
     credential = api.key()
-    e.require(api.metadata() == s['metadata'], 'Gemini model metadata changed since prepare')
+    e.require(api.metadata() == s['metadata'], 'hosted model metadata changed since prepare')
     scope = e.digest(s)
     ledger = {}
     # The advisory lock expires on process death. A persisted reservation is never replayed.
     with (e.OUT/'planner.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for ds, n, i, k in cases(e,s):
-            body = payload(e,s,ds,n,i)
+            body = payload(e,s,ds,n,i,planner)
             request_hash = e.digest(body)
             e.require(request_hash == s['requests'][k], 'planner prompt binding')
-            folder = e.work(ds,n,i,ARM)/'proposal'
+            folder = e.work(ds,n,i,planner.arm)/'proposal'
             folder.mkdir(parents=True, exist_ok=True)
             claim, receipt = folder/'reservation.json', folder/'result.json'
             binding = dict(scope=scope, case=k, request_digest=request_hash)
@@ -114,26 +128,45 @@ def hosted_plans(e, s):
     print(f'{len(ledger)} hosted proposals accounted for.',flush=True)
 
 
-def clean(e, s, model, ds, n, indices):
+def read_proposal(e, s, scope, seal, ds, n, i, arm):
+    folder = e.work(ds, n, i, arm)
+    case = f'{ds}/{n}/{i}'
+    obs = e.p.load(folder/'proposal/result.json')
+    e.require(e.digest(obs) == seal['receipts'][case] and obs['scope'] == scope and
+              obs['case'] == case and obs['request_digest'] == s['requests'][case], 'sealed planner response')
+    if obs['outcome'] in SERVICE_ERRORS:
+        return None, dict(status='provider_error', reason=obs['outcome'])
+    try:
+        e.require(obs['boundary_valid'], 'provider generation boundary')
+        plan = e.decode(obs['raw'])
+        e.old.experiment.validate(plan, n)
+    except (e.Invalid, ValueError, TypeError, KeyError) as exc:
+        return None, dict(status='invalid_plan', reason=str(exc))
+    return plan, None
+
+
+def plan_summary(e, s, arm):
+    seal = e.p.load(e.OUT/'proposals.json')
+    scope = e.digest(s)
+    e.require(seal['scope'] == scope and seal['receipts'].keys() == s['requests'].keys(),
+              'complete hosted proposal ledger required')
+    counts = Counter()
+    for ds, n, i, _ in cases(e, s):
+        _, error = read_proposal(e, s, scope, seal, ds, n, i, arm)
+        counts[error['status'] if error else 'valid_plan'] += 1
+    return dict(counts)
+
+
+def clean(e, s, model, ds, n, indices, arm=ARM):
     scope = e.digest(s)
     seal = e.p.load(e.OUT/'proposals.json')
     e.require(seal['scope'] == scope, 'planner ledger scope')
     plans = []
     for i in indices:
-        folder = e.work(ds,n,i,ARM)
-        k = f'{ds}/{n}/{i}'
-        obs = e.p.load(folder/'proposal/result.json')
-        e.require(e.digest(obs) == seal['receipts'][k] and obs['scope'] == scope and
-                  obs['case'] == k and obs['request_digest'] == s['requests'][k], 'sealed planner response')
-        if obs['outcome'] in SERVICE_ERRORS:
-            e.atomic_json(folder/'execution.json',dict(status='provider_error', reason=obs['outcome']))
-            continue
-        try:
-            e.require(obs['boundary_valid'], 'provider generation boundary')
-            plan = e.decode(obs['raw'])
-            e.old.experiment.validate(plan,n)
-        except (e.Invalid, ValueError, TypeError, KeyError) as exc:
-            e.atomic_json(folder/'execution.json',dict(status='invalid_plan', reason=str(exc)))
+        folder = e.work(ds,n,i,arm)
+        plan, error = read_proposal(e, s, scope, seal, ds, n, i, arm)
+        if error:
+            e.atomic_json(folder/'execution.json', error)
             continue
         e.p.save_once(folder/'plan.json', plan)
         plans.append((i, folder, plan))
@@ -147,8 +180,8 @@ def clean(e, s, model, ds, n, indices):
                 e.atomic_json(folder/'execution.json',dict(result,usage=journal.snapshot()['totals']))
 
 
-def write_report(e, report, s, history, grades):
-    rows, pending = report.collect_rows(s,arms=(ARM,),output=e.OUT,case_path=e.work,inherited=grades)
+def write_report(e, report, s, history, grades, arm=ARM):
+    rows, pending = report.collect_rows(s,arms=(arm,),output=e.OUT,case_path=e.work,inherited=grades)
     past = {original.row_key(r):r for r in history['rows']}
     e.require(len(past) == len(history['rows']) == len(rows) == s['planner_calls'], 'reference cohort size')
     versions, outcomes = Counter(), Counter()
@@ -158,7 +191,7 @@ def write_report(e, report, s, history, grades):
         e.require(key == original.row_key(r) and key in past, 'reference join')
         match = past.pop(key)
         r.update({a:match[a] for a in CONTROLS})
-        path = e.work(ds,n,i,ARM)/'proposal/result.json'
+        path = e.work(ds,n,i,arm)/'proposal/result.json'
         obs = e.p.load(path) if path.is_file() else {}
         if obs:
             e.require(obs['request_digest'] == s['requests'][k] and obs['case'] == k, 'report receipt binding')
@@ -166,7 +199,7 @@ def write_report(e, report, s, history, grades):
             outcomes[obs['outcome']] += 1
             if obs.get('model_version'):
                 versions[obs['model_version']] += 1
-        r[ARM].update(provider_outcome=obs.get('outcome'), provider_finish=obs.get('finish'),
+        r[arm].update(provider_outcome=obs.get('outcome'), provider_finish=obs.get('finish'),
                       provider_http_status=obs.get('http_status'), model_version=obs.get('model_version'),
                       usage_known='input_tokens' in obs and 'output_tokens' in obs)
     tables = {}
@@ -175,53 +208,54 @@ def write_report(e, report, s, history, grades):
             rr = [r for r in rows if dataset in ('all',r['dataset']) and size in ('all',r['n'])]
             table = {}
             for other in CONTROLS:
-                pair = (ARM, other)
+                pair = (arm, other)
                 stats = report.stats(rr,arms=pair)
-                own = stats['arms'][ARM]
+                own = stats['arms'][arm]
                 own['valid'] -= own['status_counts'].get('provider_error',0)
                 own['known_planner_tokens'] = own['planner_tokens']
-                own['unmetered_attempts'] = sum(r[ARM]['provider_outcome'] is not None and not r[ARM]['usage_known'] for r in rr)
-                if own['unmetered_attempts'] or any(r[ARM]['provider_outcome'] is None for r in rr):
+                own['unmetered_attempts'] = sum(r[arm]['provider_outcome'] is not None and not r[arm]['usage_known'] for r in rr)
+                if own['unmetered_attempts'] or any(r[arm]['provider_outcome'] is None for r in rr):
                     own['planner_tokens'] = None
                 stats.update(original.matched(rr,pair))
                 if stats['cases'] and all(r[a]['robust'] is not None for r in rr for a in pair):
                     stats['saving_interval'] = report.interval(rr,arms=pair)
                 table['__vs__'.join(pair)] = stats
-            table['all_four'] = original.matched(rr,(ARM,*CONTROLS))
+            table['all_four'] = original.matched(rr,(arm,*CONTROLS))
             tables[f'{dataset}/{size}'] = table
     scope = e.digest(s)
     clean_count = len(e.cells(s))
-    completed = [r for r in rows if r[ARM]['status']=='completed']
+    completed = [r for r in rows if r[arm]['status']=='completed']
     def receipt_count(phase,n):
         paths = [e.OUT/phase/f'complete-{j}.json' for j in range(n)]
         return sum(p.is_file() and e.p.load(p)==scope for p in paths)
     coverage = dict(planner_receipts=receipts, provider_outcomes=dict(outcomes), model_versions=dict(versions),
                     clean_receipts=receipt_count('clean',clean_count), clean_shards=clean_count,
                     repair_receipts=receipt_count('repair',len(completed)), repair_shards=len(completed),
-                    expected_incidents=sum(r['n'] for r in completed), owner_receipts=sum(len(r[ARM]['owners']) for r in rows),
+                    expected_incidents=sum(r['n'] for r in completed), owner_receipts=sum(len(r[arm]['owners']) for r in rows),
                     pending_math=len(pending))
     final = (receipts == s['planner_calls'] and coverage['clean_receipts'] == clean_count and
              coverage['repair_receipts'] == len(completed) and coverage['expected_incidents'] == coverage['owner_receipts']
-             and not pending and all(r[ARM]['robust'] is not None and not r[ARM]['unresolved_reserved'] for r in rows))
+             and not pending and all(r[arm]['robust'] is not None and not r[arm]['unresolved_reserved'] for r in rows))
     for r in rows:
-        own = r[ARM]
+        own = r[arm]
         own['known_planner_tokens'] = own['planner_tokens']
         if not own['usage_known']:
             own['planner_tokens'] = None
     if len(versions)>1:
-        print('Google reported multiple model versions. Interpret the pooled arm as an endpoint comparison.',flush=True)
+        print('The provider reported multiple model versions. Interpret the pooled arm as an endpoint comparison.',flush=True)
     e.atomic_json(e.OUT/'math-review.private.json', dict(scope_digest=scope,records=list(pending.values())))
     e.atomic_json(e.OUT/'results.json', dict(scope=scope,final=final,coverage=coverage,rows=rows,summary=tables))
     print(json.dumps(dict(final=final,**coverage)))
     print(e.OUT/'results.json')
 
 
-def submit(e, s, phase):
+def submit(e, s, phase, planner=GEMINI):
     seal = e.p.load(e.OUT/'proposals.json')
     e.require(seal['scope']==e.digest(s) and seal['receipts'].keys()==s['requests'].keys(),
               'complete hosted proposal ledger required')
-    os.environ.pop('GEMINI_API_KEY',None)
-    e.submit(s,phase,entry=Path(__file__).resolve(),partitions=s['partitions'])
+    for name in ('OPENAI_API_KEY', 'GEMINI_API_KEY', 'OPENROUTER_API_KEY', 'MISTRAL_API_KEY', 'GROQ_API_KEY'):
+        os.environ.pop(name,None)
+    e.submit(s,phase,entry=planner.entry,partitions=s['partitions'])
 
 
 def wait_phase(e, s, phase):
@@ -259,9 +293,9 @@ def wait_phase(e, s, phase):
         time.sleep(45)
 
 
-def main():
+def main(planner=GEMINI):
     os.umask(0o077)
-    cli = argparse.ArgumentParser(description=__doc__)
+    cli = argparse.ArgumentParser(description=f"Expanded Experiment D with {planner.transport.MODEL} as planner.")
     subs = cli.add_subparsers(dest='action',required=True)
     for name in ('prepare','plan','drive','report'):
         subs.add_parser(name)
@@ -272,39 +306,41 @@ def main():
             sub.add_argument('binding')
     args = cli.parse_args()
     e, report = original.runtime()
-    e.OUT = e.old.OUT.parent/NAME
-    e.ARMS = (ARM,)
+    e.OUT = e.old.OUT.parent/planner.name
+    e.ARMS = (planner.arm,)
     path = e.OUT/'scope.json'
     if args.action == 'prepare':
         e.OUT.mkdir(exist_ok=True)
         parent,history,grades = inputs(e)
-        s = build_scope(e,parent,history,grades,api.metadata())
+        s = build_scope(e,parent,history,grades,planner.transport.metadata(),planner)
         original.model_inventory(e,s)
         e.p.save_once(path,s)
-        print(json.dumps(dict(scope=e.digest(s), model=api.MODEL, sources=original.COUNTS, planner_calls=s['planner_calls'],
+        print(json.dumps(dict(scope=e.digest(s), model=planner.transport.MODEL, sources=original.COUNTS, planner_calls=s['planner_calls'],
                               clean_shards=len(e.cells(s)), clean_worker_call_cap=s['clean_worker_call_cap'], concurrent_gpus=s['parallelism'])))
         return
     s = e.p.load(path)
-    e.require(s['protocol']==NAME and s['parent']==PARENT and s['implementation']==implementation(e) and
-              s['parent_runtime']==e.code(original.RUNTIME), 'frozen runtime or Gemini scope changed')
+    e.require(s['protocol']==planner.name and s['parent']==PARENT and s['implementation']==implementation(e,planner) and
+              s['parent_runtime']==e.code(original.RUNTIME), 'frozen runtime or planner scope changed')
     if args.action == 'allocated':
-        e.allocated(s,args.phase,args.binding,clean_fn=lambda *args: clean(e,*args),model_loader=lambda:original.model_inventory(e,s))
+        e.allocated(s,args.phase,args.binding,clean_fn=lambda *args: clean(e,*args,arm=planner.arm),model_loader=lambda:original.model_inventory(e,s))
         return
     parent,history,grades = inputs(e)
-    e.require(s == build_scope(e,parent,history,grades,s['metadata']), 'prepared scope changed')
+    e.require(s == build_scope(e,parent,history,grades,s['metadata'],planner), 'prepared scope changed')
     if args.action in ('plan','drive'):
         e.require(not os.environ.get('SLURM_JOB_ID'), 'the driver runs from the login terminal')
         if not (e.OUT/'proposals.json').exists():
-            hosted_plans(e,s)
-        if args.action == 'drive':
+            hosted_plans(e,s,planner)
+        if args.action == 'plan':
+            print(json.dumps({'proposals': plan_summary(e, s, planner.arm)}), flush=True)
+        else:
             for phase in ('clean','repair'):
-                submit(e,s,phase)
+                submit(e,s,phase,planner)
                 wait_phase(e,s,phase)
-            write_report(e,report,s,history,grades)
+            write_report(e,report,s,history,grades,planner.arm)
     elif args.action == 'submit':
-        submit(e,s,args.phase)
+        submit(e,s,args.phase,planner)
     else:
-        write_report(e,report,s,history,grades)
+        write_report(e,report,s,history,grades,planner.arm)
 
 
 if __name__ == '__main__':
